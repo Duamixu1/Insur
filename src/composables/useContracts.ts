@@ -1,14 +1,18 @@
 import { ref, computed } from 'vue'
+import { ethers } from 'ethers'
 import type { WeatherData, PolicyData, ESGNFTData } from '@/types/contracts'
-import { CONTRACT_ADDRESSES, MONAD_TESTNET, NETWORK_CONFIG } from '@/types/contracts'
+import { CONTRACT_ADDRESSES, MONAD_TESTNET, NETWORK_CONFIG, getContractAddresses } from '@/types/contracts'
 import { WEATHER_ORACLE_ABI, INSURANCE_ABI, ESG_REGISTRY_ABI } from '@/types/abis'
 
 // 全局状态
 const ethereum = ref<any>(null)
+const provider = ref<ethers.BrowserProvider | null>(null)
+const signer = ref<ethers.JsonRpcSigner | null>(null)
 const isConnected = ref(false)
 const userAddress = ref<string>('')
 const isLoading = ref(false)
 const error = ref<string>('')
+const chainId = ref<number>(0)
 
 export function useContracts() {
   // 检测MetaMask是否可用
@@ -124,10 +128,18 @@ export function useContracts() {
       }
       
       if (accounts && accounts.length > 0) {
-        // 直接设置用户地址，不使用ethers signer
+        // 初始化ethers provider和signer
+        provider.value = new ethers.BrowserProvider(ethereum.value)
+        signer.value = await provider.value.getSigner()
+        
+        // 获取当前网络ID
+        const network = await provider.value.getNetwork()
+        chainId.value = Number(network.chainId)
+        
         userAddress.value = accounts[0]
         isConnected.value = true
         console.log('钱包连接成功:', accounts[0])
+        console.log('当前网络ID:', chainId.value)
         return true
       } else {
         throw new Error('未获取到账户信息，请确保MetaMask中至少有一个账户')
@@ -144,8 +156,11 @@ export function useContracts() {
   // 断开钱包连接
   const disconnectWallet = () => {
     ethereum.value = null
+    provider.value = null
+    signer.value = null
     userAddress.value = ''
     isConnected.value = false
+    chainId.value = 0
     error.value = ''
   }
 
@@ -210,7 +225,7 @@ export function useContracts() {
     }
   }
 
-  // 简化的合约交互函数（暂时返回模拟数据，专注解决钱包连接问题）
+  // 检查钱包连接和合约准备状态
   const checkWalletConnection = () => {
     if (!isConnected.value || !userAddress.value) {
       throw new Error('钱包未连接')
@@ -218,54 +233,157 @@ export function useContracts() {
     if (!ethereum.value) {
       throw new Error('MetaMask未安装')
     }
-  }
-
-  // 简化的合约函数（返回模拟数据，专注解决钱包连接问题）
-  const getLatestWeatherData = async () => {
-    checkWalletConnection()
-    // 返回模拟天气数据
-    return {
-      temperature: 25,
-      humidity: 60,
-      windSpeed: 10,
-      timestamp: Date.now()
+    if (!provider.value || !signer.value) {
+      throw new Error('Provider未初始化')
     }
   }
 
-  const buyPolicy = async (policyType: number, premium: string) => {
+  // 获取合约实例
+  const getWeatherOracleContract = () => {
     checkWalletConnection()
-    // 模拟交易哈希
-    return '0x' + Math.random().toString(16).substr(2, 64)
+    const addresses = getContractAddresses(chainId.value)
+    return new ethers.Contract(addresses.WEATHER_ORACLE, WEATHER_ORACLE_ABI, signer.value)
+  }
+
+  const getInsuranceContract = () => {
+    checkWalletConnection()
+    const addresses = getContractAddresses(chainId.value)
+    return new ethers.Contract(addresses.INSURANCE, INSURANCE_ABI, signer.value)
+  }
+
+  const getESGRegistryContract = () => {
+    checkWalletConnection()
+    const addresses = getContractAddresses(chainId.value)
+    return new ethers.Contract(addresses.ESG_REGISTRY, ESG_REGISTRY_ABI, signer.value)
+  }
+
+  // 真实的合约交互函数
+  const getLatestWeatherData = async () => {
+    try {
+      const contract = getWeatherOracleContract()
+      const data = await contract.getLatestWeatherData()
+      return {
+        date: data.date,
+        droughtIndex: Number(data.droughtIndex),
+        timestamp: Number(data.timestamp)
+      }
+    } catch (error: any) {
+      console.error('获取天气数据失败:', error)
+      throw new Error('获取天气数据失败: ' + error.message)
+    }
+  }
+
+  const buyPolicy = async (threshold: number, premium: string) => {
+    try {
+      const contract = getInsuranceContract()
+      // 将premium转换为wei
+      const premiumWei = ethers.parseEther(premium)
+      
+      const tx = await contract.buyPolicy(threshold, { value: premiumWei })
+      console.log('购买保险交易已发送:', tx.hash)
+      
+      // 等待交易确认
+      const receipt = await tx.wait()
+      console.log('购买保险交易已确认:', receipt.hash)
+      
+      return receipt.hash
+    } catch (error: any) {
+      console.error('购买保险失败:', error)
+      throw new Error('购买保险失败: ' + error.message)
+    }
   }
 
   const claimPayout = async (policyId: number) => {
-    checkWalletConnection()
-    // 模拟交易哈希
-    return '0x' + Math.random().toString(16).substr(2, 64)
+    try {
+      const contract = getInsuranceContract()
+      const tx = await contract.claimPayout(policyId)
+      console.log('申请理赔交易已发送:', tx.hash)
+      
+      const receipt = await tx.wait()
+      console.log('申请理赔交易已确认:', receipt.hash)
+      
+      return receipt.hash
+    } catch (error: any) {
+      console.error('申请理赔失败:', error)
+      throw new Error('申请理赔失败: ' + error.message)
+    }
   }
 
   const getUserPolicies = async () => {
-    checkWalletConnection()
-    // 返回模拟保单数据
-    return []
+    try {
+      const contract = getInsuranceContract()
+      const policyIds = await contract.getUserPolicies(userAddress.value)
+      
+      // 获取每个保单的详细信息
+      const policies = []
+      for (const policyId of policyIds) {
+        const policy = await contract.getPolicyDetails(policyId)
+        policies.push({
+          id: Number(policyId),
+          farmer: policy.farmer,
+          threshold: Number(policy.threshold),
+          premium: ethers.formatEther(policy.premium),
+          isActive: policy.isActive,
+          hasClaimed: policy.hasClaimed
+        })
+      }
+      
+      return policies
+    } catch (error: any) {
+      console.error('获取用户保单失败:', error)
+      throw new Error('获取用户保单失败: ' + error.message)
+    }
   }
 
   const canClaim = async (policyId: number): Promise<boolean> => {
-    checkWalletConnection()
-    // 返回模拟理赔条件
-    return true
+    try {
+      const contract = getInsuranceContract()
+      const policy = await contract.getPolicyDetails(policyId)
+      
+      // 检查保单是否激活且未理赔
+      if (!policy.isActive || policy.hasClaimed) {
+        return false
+      }
+      
+      // 获取最新天气数据检查是否满足理赔条件
+      const weatherData = await getLatestWeatherData()
+      return weatherData.droughtIndex <= policy.threshold
+    } catch (error: any) {
+      console.error('检查理赔条件失败:', error)
+      return false
+    }
   }
 
   const claimInsurance = async (policyId: number) => {
-    checkWalletConnection()
-    // 模拟交易哈希
-    return '0x' + Math.random().toString(16).substr(2, 64)
+    return await claimPayout(policyId)
   }
 
   const getUserNFTs = async () => {
-    checkWalletConnection()
-    // 返回模拟NFT数据
-    return []
+    try {
+      const contract = getESGRegistryContract()
+      const nfts = await contract.getUserNFTs(userAddress.value)
+      
+      // 获取每个NFT的元数据
+      const nftData = []
+      for (const nft of nfts) {
+        const metadata = await contract.getNFTMetadata(nft.tokenId)
+        nftData.push({
+          tokenId: Number(nft.tokenId),
+          carbonScore: Number(nft.carbonScore),
+          mintDate: Number(nft.mintDate),
+          metadata: {
+            name: metadata.name,
+            description: metadata.description,
+            image: metadata.image
+          }
+        })
+      }
+      
+      return nftData
+    } catch (error: any) {
+      console.error('获取用户NFT失败:', error)
+      throw new Error('获取用户NFT失败: ' + error.message)
+    }
   }
 
   // 计算属性

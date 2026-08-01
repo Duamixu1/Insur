@@ -217,12 +217,12 @@ const refreshData = async () => {
   try {
     const data = await getLatestWeatherData()
     if (data) {
-      // 转换数据格式以匹配WeatherData接口
+      // 使用合约返回的真实数据
       weatherData.value = {
-        date: new Date().toISOString().split('T')[0],
-        droughtIndex: data.temperature - 30, // 简单转换为干旱指数
+        date: data.date || new Date().toISOString().split('T')[0],
+        droughtIndex: data.droughtIndex,
         timestamp: data.timestamp,
-        level: data.temperature > 30 ? 'NORMAL' : data.temperature > 25 ? 'MODERATE' : 'SEVERE'
+        level: data.droughtIndex >= 0 ? 'NORMAL' : data.droughtIndex >= -1000 ? 'MODERATE' : 'SEVERE'
       }
     }
   } catch (err) {
